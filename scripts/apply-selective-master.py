@@ -260,6 +260,14 @@ edit("qmlui/virtualconsole/vcslider.cpp",
 "VCSlider string to mode")
 
 edit("qmlui/virtualconsole/vcslider.cpp",
+'''    if (m_sliderMode == Limit && mode != Limit)
+        clearChannelLimits();''',
+'''    if ((m_sliderMode == Limit && mode != Limit) ||
+        (m_sliderMode == SelectiveMaster && mode != SelectiveMaster))
+        clearChannelLimits();''',
+"VCSlider cleanup on mode change")
+
+edit("qmlui/virtualconsole/vcslider.cpp",
 '''    Q_ASSERT(mode >= Level && mode <= Limit);''',
 '''    Q_ASSERT(mode >= Level && mode <= SelectiveMaster);''',
 "VCSlider mode assertion")
