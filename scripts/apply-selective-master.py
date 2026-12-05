@@ -271,6 +271,20 @@ edit("qmlui/virtualconsole/vcslider.cpp",
 "VCSlider cleanup on mode change")
 
 edit("qmlui/virtualconsole/vcslider.cpp",
+'''        case Adjust:
+            if (adjust)
+                m_adjustChangeCounter++;
+        break;''',
+'''        case Adjust:
+            if (adjust)
+                m_adjustChangeCounter++;
+        break;
+        case Limit:
+        case SelectiveMaster:
+        break;''',
+"VCSlider setValue switch cases")
+
+edit("qmlui/virtualconsole/vcslider.cpp",
 '''    Q_ASSERT(mode >= Level && mode <= Limit);''',
 '''    Q_ASSERT(mode >= Level && mode <= SelectiveMaster);''',
 "VCSlider mode assertion")
@@ -334,11 +348,12 @@ start = s.index("void VCSlider::writeDMXLimit(")
 end = s.index("\nvoid VCSlider::writeDMXLevel(", start)
 limit_fn = s[start:end]
 scale_fn = limit_fn.replace("writeDMXLimit", "writeDMXSelectiveMaster")
-scale_fn = scale_fn.replace("QList<Universe::ChannelLimit>", "QVector<QList<Universe::ChannelScale>>")
+scale_fn = scale_fn.replace("QVector<QList<Universe::ChannelLimit>>", "QVector<QList<Universe::ChannelScale>>")
 scale_fn = scale_fn.replace("Universe::ChannelLimit limit;", "Universe::ChannelScale scale;")
 scale_fn = scale_fn.replace("limit.address", "scale.address")
 scale_fn = scale_fn.replace("limit.channelCount", "scale.channelCount")
 scale_fn = scale_fn.replace("limit.value", "scale.value")
+scale_fn = scale_fn.replace("limit;", "scale;")
 scale_fn = scale_fn.replace("limits[", "scales[")
 scale_fn = scale_fn.replace("limits.size()", "scales.size()")
 scale_fn = scale_fn.replace("limits[i]", "scales[i]")
