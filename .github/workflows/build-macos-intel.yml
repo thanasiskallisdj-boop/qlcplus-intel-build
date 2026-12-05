@@ -1,6 +1,9 @@
 name: Build QLC+ Matrix for Intel Mac
 
 on:
+  push:
+    branches:
+      - feature/selective-master-reduce
   workflow_dispatch:
 
 permissions:
