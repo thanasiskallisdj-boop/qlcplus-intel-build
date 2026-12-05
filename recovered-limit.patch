@@ -1,0 +1,504 @@
+diff --git a/engine/src/universe.cpp b/engine/src/universe.cpp
+index 911fadf..c6e7aa3 100644
+--- a/engine/src/universe.cpp
++++ b/engine/src/universe.cpp
+@@ -20,6 +20,7 @@
+ #include <QXmlStreamReader>
+ #include <QXmlStreamWriter>
+ #include <QElapsedTimer>
++#include <QMutexLocker>
+ #include <QDebug>
+ #include <math.h>
+ 
+@@ -358,6 +359,70 @@ void Universe::tick()
+         m_semaphore.release(1);
+ }
+ 
++void Universe::setChannelLimits(quint32 owner, const QList<ChannelLimit> &limits)
++{
++    QMutexLocker locker(&m_channelLimitsMutex);
++    if (limits.isEmpty())
++        m_channelLimits.remove(owner);
++    else
++        m_channelLimits.insert(owner, limits);
++}
++
++void Universe::removeChannelLimits(quint32 owner)
++{
++    QMutexLocker locker(&m_channelLimitsMutex);
++    m_channelLimits.remove(owner);
++}
++
++void Universe::applyChannelLimits()
++{
++    QList<ChannelLimit> limits;
++    {
++        QMutexLocker locker(&m_channelLimitsMutex);
++        for (auto it = m_channelLimits.constBegin(); it != m_channelLimits.constEnd(); ++it)
++            limits.append(it.value());
++    }
++
++    QSet<int> currentAddresses;
++    for (const ChannelLimit &limit : limits)
++    {
++        if (limit.address < 0 || limit.address >= m_usedChannels ||
++            (limit.channelCount != 1 && limit.channelCount != 2) ||
++            limit.address + limit.channelCount > m_usedChannels)
++            continue;
++
++        for (int i = 0; i < limit.channelCount; ++i)
++            currentAddresses.insert(limit.address + i);
++    }
++
++    // Rebuild previously limited output bytes from their un-limited source
++    // values first. This also releases a ceiling immediately when its slider
++    // is moved, deselected or deleted, including on non-intensity channels.
++    for (int address : m_limitedAddresses)
++        updatePostGMValue(address);
++
++    for (const ChannelLimit &limit : limits)
++    {
++        if (limit.address < 0 || limit.address >= m_usedChannels ||
++            (limit.channelCount != 1 && limit.channelCount != 2) ||
++            limit.address + limit.channelCount > m_usedChannels)
++            continue;
++
++        quint32 current = 0;
++        for (int i = 0; i < limit.channelCount; ++i)
++            current = (current << 8) | uchar(m_postGMValues->at(limit.address + i));
++
++        if (current <= limit.value)
++            continue;
++
++        quint32 capped = limit.value;
++        for (int i = 0; i < limit.channelCount; ++i)
++            (*m_postGMValues)[limit.address + i] = char((capped >> (8 * (limit.channelCount - 1 - i))) & 0xFF);
++    }
++
++    m_limitedAddresses = currentAddresses;
++}
++
+ void Universe::processFaders(uint elapsedMs)
+ {
+     flushInput();
+@@ -394,6 +459,10 @@ void Universe::processFaders(uint elapsedMs)
+     foreach (const QSharedPointer<GenericFader> &fader, activeFaders)
+         fader->write(this, elapsedMs);
+ 
++    // Apply ceilings only after all DMX sources, Grand Master, modifiers and
++    // passthrough have contributed to the final universe values.
++    applyChannelLimits();
++
+     bool dataChanged = hasChanged();
+     const QByteArray postGM = QByteArray::fromRawData(m_postGMValues->constData(), m_usedChannels);
+     dumpOutput(postGM, dataChanged);
+diff --git a/engine/src/universe.h b/engine/src/universe.h
+index e3478fe..dd9ea41 100644
+--- a/engine/src/universe.h
++++ b/engine/src/universe.h
+@@ -26,6 +26,9 @@
+ #include <QByteArray>
+ #include <QThread>
+ #include <QSet>
++#include <QMutex>
++#include <QMap>
++#include <QList>
+ #include <atomic>
+ 
+ #include "inputpatch.h"
+@@ -390,6 +393,20 @@ public:
+     /** Request a new priority for a fader with the provided intance */
+     void requestFaderPriority(QSharedPointer<GenericFader> fader, FaderPriority priority);
+ 
++    /** A final-output ceiling for one DMX channel or a 16-bit channel pair. */
++    struct ChannelLimit
++    {
++        int address;
++        int channelCount;
++        quint32 value;
++    };
++
++    /** Replace all final-output limits owned by $owner in this universe. */
++    void setChannelLimits(quint32 owner, const QList<ChannelLimit> &limits);
++
++    /** Remove all final-output limits owned by $owner from this universe. */
++    void removeChannelLimits(quint32 owner);
++
+     /** Retrieve a modifiable list of the currently active faders */
+     QList<QSharedPointer<GenericFader> > faders();
+ 
+@@ -407,6 +424,9 @@ public slots:
+ protected:
+     void processFaders(uint elapsedMs);
+ 
++    /** Apply per-channel ceilings after all sources, GM and passthrough are mixed. */
++    void applyChannelLimits();
++
+     /** DMX writer thread worker method */
+     void run() override;
+ 
+@@ -430,6 +450,12 @@ protected:
+     QRecursiveMutex m_fadersMutex;
+ #endif
+ 
++    /** Per-slider output ceilings. Protected independently from the fader list. */
++    QMutex m_channelLimitsMutex;
++    QMap<quint32, QList<ChannelLimit>> m_channelLimits;
++    /** Addresses limited on the previous tick, restored before reapplying limits. */
++    QSet<int> m_limitedAddresses;
++
+     /************************************************************************
+      * Values
+      ************************************************************************/
+diff --git a/engine/test/universe/universe_test.cpp b/engine/test/universe/universe_test.cpp
+index 8d3864e..a0847c7 100644
+--- a/engine/test/universe/universe_test.cpp
++++ b/engine/test/universe/universe_test.cpp
+@@ -431,6 +431,65 @@ void Universe_Test::writeRelative()
+ 
+ }
+ 
++void Universe_Test::channelLimits()
++{
++    m_uni->setChannelCapability(0, QLCChannel::Pan);
++    QVERIFY(m_uni->write(0, 200));
++
++    m_uni->setChannelLimits(1, QList<Universe::ChannelLimit>{{0, 1, 100}});
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 100);
++
++    // Values below the ceiling must pass through unchanged.
++    QVERIFY(m_uni->write(0, 50));
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 50);
++
++    // A second slider applies the lower of the two active limits.
++    QVERIFY(m_uni->write(0, 220));
++    m_uni->setChannelLimits(2, QList<Universe::ChannelLimit>{{0, 1, 60}});
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 60);
++
++    // Removing one slider restores the remaining slider's ceiling.
++    m_uni->removeChannelLimits(2);
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 100);
++
++    // Removing the final slider restores the original DMX value.
++    m_uni->removeChannelLimits(1);
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 220);
++}
++
++void Universe_Test::channelLimits16Bit()
++{
++    QVERIFY(m_uni->writeMultiple(2, 50000, 2));
++    m_uni->setChannelLimits(1, QList<Universe::ChannelLimit>{{2, 2, 32767}});
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(2)), 127);
++    QCOMPARE(int(m_uni->postGMValue(3)), 255);
++
++    m_uni->removeChannelLimits(1);
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(2)), 195);
++    QCOMPARE(int(m_uni->postGMValue(3)), 80);
++}
++
++void Universe_Test::channelLimitsPassthrough()
++{
++    m_uni->setChannelCapability(0, QLCChannel::Pan);
++    m_uni->setPassthrough(true);
++    m_uni->slotInputValueChanged(0, 0, 200);
++    m_uni->setChannelLimits(1, QList<Universe::ChannelLimit>{{0, 1, 100}});
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 100);
++
++    m_uni->removeChannelLimits(1);
++    m_uni->processFaders(1);
++    QCOMPARE(int(m_uni->postGMValue(0)), 200);
++}
++
+ void Universe_Test::reset()
+ {
+     int i;
+diff --git a/engine/test/universe/universe_test.h b/engine/test/universe/universe_test.h
+index 58dbc77..cb94a2c 100644
+--- a/engine/test/universe/universe_test.h
++++ b/engine/test/universe/universe_test.h
+@@ -44,6 +44,9 @@ private slots:
+     void applyGM();
+     void write();
+     void writeRelative();
++    void channelLimits();
++    void channelLimits16Bit();
++    void channelLimitsPassthrough();
+     void reset();
+     void passthroughMerge();
+     void passthroughReplace();
+diff --git a/qmlui/qml/virtualconsole/VCSliderProperties.qml b/qmlui/qml/virtualconsole/VCSliderProperties.qml
+index 8de631b..bb0be23 100644
+--- a/qmlui/qml/virtualconsole/VCSliderProperties.qml
++++ b/qmlui/qml/virtualconsole/VCSliderProperties.qml
+@@ -204,6 +204,23 @@ Rectangle
+                     Layout.fillWidth: true
+                     label: qsTr("Grand Master")
+                 }
++
++                // row 3
++                CustomCheckBox
++                {
++                    implicitWidth: UISettings.iconSizeMedium
++                    implicitHeight: implicitWidth
++                    ButtonGroup.group: sliderModeGroup
++                    checked: widgetRef ? widgetRef.sliderMode === VCSlider.Limit : false
++                    onClicked: if (checked && widgetRef) widgetRef.sliderMode = VCSlider.Limit
++                }
++
++                RobotoText
++                {
++                    height: gridItemsHeight
++                    Layout.fillWidth: true
++                    label: qsTr("Limit")
++                }
+               }
+         } // end of SectionBox
+ 
+@@ -277,8 +294,8 @@ Rectangle
+ 
+         SectionBox
+         {
+-            visible: widgetRef ? widgetRef.sliderMode === VCSlider.Level : false
+-            sectionLabel: qsTr("Level mode")
++            visible: widgetRef ? (widgetRef.sliderMode === VCSlider.Level || widgetRef.sliderMode === VCSlider.Limit) : false
++            sectionLabel: widgetRef && widgetRef.sliderMode === VCSlider.Limit ? qsTr("Limit mode") : qsTr("Level mode")
+ 
+             sectionContents:
+               GridLayout
+@@ -350,12 +367,14 @@ Rectangle
+                 // row 2
+                 RobotoText
+                 {
++                    visible: widgetRef ? widgetRef.sliderMode === VCSlider.Level : true
+                     height: gridItemsHeight
+                     label: qsTr("Click & Go button")
+                 }
+ 
+                 CustomComboBox
+                 {
++                    visible: widgetRef ? widgetRef.sliderMode === VCSlider.Level : true
+                     Layout.fillWidth: true
+                     model: [
+                         { mLabel: qsTr("None"), mValue: VCSlider.CnGNone },
+@@ -369,6 +388,7 @@ Rectangle
+                 // row 3
+                 CustomCheckBox
+                 {
++                    visible: widgetRef ? widgetRef.sliderMode === VCSlider.Level : true
+                     implicitWidth: UISettings.iconSizeMedium
+                     implicitHeight: implicitWidth
+                     checked: widgetRef ? widgetRef.monitorEnabled : true
+@@ -376,6 +396,7 @@ Rectangle
+                 }
+                 RobotoText
+                 {
++                    visible: widgetRef ? widgetRef.sliderMode === VCSlider.Level : true
+                     height: gridItemsHeight
+                     label: qsTr("Monitor channel levels")
+                 }
+diff --git a/qmlui/virtualconsole/vcslider.cpp b/qmlui/virtualconsole/vcslider.cpp
+index e61d772..9a3df51 100644
+--- a/qmlui/virtualconsole/vcslider.cpp
++++ b/qmlui/virtualconsole/vcslider.cpp
+@@ -20,6 +20,9 @@
+ #include <QXmlStreamReader>
+ #include <QXmlStreamWriter>
+ #include <QQmlEngine>
++#include <QSet>
++#include <QVector>
++#include <QMutexLocker>
+ #include <qmath.h>
+ 
+ #include "treemodelitem.h"
+@@ -117,6 +120,8 @@ VCSlider::VCSlider(Doc *doc, QObject *parent)
+ 
+ VCSlider::~VCSlider()
+ {
++    clearChannelLimits();
++
+     /* When application exits these are already NULL and unregistration
+        is no longer necessary. But a normal deletion of a VCSlider in
+        design mode must unregister the slider. */
+@@ -267,6 +272,7 @@ QString VCSlider::sliderModeToString(SliderMode mode)
+         case Submaster: return QString("Submaster");
+         case GrandMaster: return QString("GrandMaster");
+         case Adjust: return QString("Adjust");
++        case Limit: return QString("Limit");
+         default: return QString("Unknown");
+     }
+ }
+@@ -279,6 +285,8 @@ VCSlider::SliderMode VCSlider::stringToSliderMode(const QString& mode)
+         return Submaster;
+     else if (mode == QString("GrandMaster"))
+         return GrandMaster;
++    else if (mode == QString("Limit"))
++        return Limit;
+     else
+         return Adjust;
+ }
+@@ -290,7 +298,10 @@ VCSlider::SliderMode VCSlider::sliderMode() const
+ 
+ void VCSlider::setSliderMode(SliderMode mode)
+ {
+-    Q_ASSERT(mode >= Level && mode <= GrandMaster);
++    Q_ASSERT(mode >= Level && mode <= Limit);
++
++    if (m_sliderMode == Limit && mode != Limit)
++        clearChannelLimits();
+ 
+     if (mode != m_sliderMode)
+         Tardis::instance()->enqueueAction(Tardis::VCSliderSetMode, id(), m_sliderMode, mode);
+@@ -316,6 +327,15 @@ void VCSlider::setSliderMode(SliderMode mode)
+             setValue(0);
+             m_doc->masterTimer()->registerDMXSource(this);
+         break;
++        case Limit:
++            setAdjustFlashEnabled(false);
++            setMonitorEnabled(false);
++            setControlledFunction(Function::invalidId());
++            setValueDisplayStyle(PercentageValue);
++            removeActiveFaders();
++            setValue(UCHAR_MAX);
++            m_doc->masterTimer()->registerDMXSource(this);
++        break;
+         case Submaster:
+         case GrandMaster:
+             // disable all unneeded features
+@@ -1605,6 +1625,103 @@ void VCSlider::writeDMX(MasterTimer* timer, QList<Universe*> universes)
+         writeDMXLevel(timer, universes);
+     else if (sliderMode() == Adjust)
+         writeDMXAdjust(timer, universes);
++    else if (sliderMode() == Limit)
++        writeDMXLimit(universes);
++}
++
++void VCSlider::clearChannelLimits()
++{
++    if (m_doc == nullptr || m_doc->inputOutputMap() == nullptr)
++        return;
++
++    QList<Universe *> universes = m_doc->inputOutputMap()->claimUniverses();
++    for (Universe *universe : universes)
++    {
++        if (universe != nullptr)
++            universe->removeChannelLimits(id());
++    }
++    m_doc->inputOutputMap()->releaseUniverses(false);
++}
++
++void VCSlider::writeDMXLimit(QList<Universe *> universes)
++{
++    QMutexLocker locker(&m_levelValueMutex);
++
++    QVector<QList<Universe::ChannelLimit>> limits(universes.size());
++    QSet<quint64> handledChannels;
++
++    for (const SceneValue &scv : m_levelChannels)
++    {
++        Fixture *fixture = m_doc->fixture(scv.fxi);
++        if (fixture == nullptr || fixture->fixtureMode() == nullptr ||
++            scv.channel >= fixture->channels())
++            continue;
++
++        QLCFixtureMode *mode = fixture->fixtureMode();
++        quint32 primary = mode->primaryChannel(scv.channel);
++        if (primary == QLCChannel::invalid())
++            primary = scv.channel;
++        if (primary >= fixture->channels())
++            continue;
++
++        const quint64 key = (quint64(scv.fxi) << 32) | primary;
++        if (handledChannels.contains(key))
++            continue;
++        handledChannels.insert(key);
++
++        quint32 channelCount = 1;
++        quint32 secondary = QLCChannel::invalid();
++        for (quint32 ch = 0; ch < fixture->channels(); ++ch)
++        {
++            if (mode->primaryChannel(ch) == primary)
++            {
++                secondary = ch;
++                channelCount = 2;
++                break;
++            }
++        }
++
++        quint32 absoluteAddress = fixture->channelAddress(primary);
++        quint32 universeIndex = absoluteAddress >> 9;
++        quint32 address = absoluteAddress & 0x01FF;
++        if (universeIndex >= quint32(universes.size()) || universes[int(universeIndex)] == nullptr)
++            continue;
++
++        // A 16-bit channel pair is represented as one value. If a pair crosses
++        // a universe boundary, fall back to the selected byte rather than
++        // reading or writing beyond this universe's address space.
++        if (channelCount == 2)
++        {
++            quint32 secondaryAddress = fixture->channelAddress(secondary);
++            if (secondaryAddress != absoluteAddress + 1 || (secondaryAddress >> 9) != universeIndex)
++            {
++                // The selected byte still receives a valid 8-bit limit when
++                // a 16-bit pair straddles a universe boundary.
++                absoluteAddress = fixture->channelAddress(scv.channel);
++                universeIndex = absoluteAddress >> 9;
++                address = absoluteAddress & 0x01FF;
++                channelCount = 1;
++                if (universeIndex >= quint32(universes.size()) || universes[int(universeIndex)] == nullptr)
++                    continue;
++            }
++        }
++
++        Universe::ChannelLimit limit;
++        limit.address = int(address);
++        limit.channelCount = int(channelCount);
++        limit.value = (channelCount == 1)
++                    ? quint32(m_value)
++                    : quint32((quint64(m_value) * 65535 + 127) / 255);
++        limits[int(universeIndex)].append(limit);
++    }
++
++    for (int i = 0; i < universes.size(); ++i)
++    {
++        if (universes[i] != nullptr)
++            universes[i]->setChannelLimits(id(), limits[i]);
++    }
++
++    m_levelValueChanged = false;
+ }
+ 
+ void VCSlider::writeDMXLevel(MasterTimer* timer, QList<Universe *> universes)
+diff --git a/qmlui/virtualconsole/vcslider.h b/qmlui/virtualconsole/vcslider.h
+index 6459284..9f9c784 100644
+--- a/qmlui/virtualconsole/vcslider.h
++++ b/qmlui/virtualconsole/vcslider.h
+@@ -174,7 +174,7 @@ protected:
+      * Slider Mode
+      *********************************************************************/
+ public:
+-    enum SliderMode { Level, Adjust, Submaster, GrandMaster };
++    enum SliderMode { Level, Adjust, Submaster, GrandMaster, Limit };
+     Q_ENUM(SliderMode)
+ 
+ public:
+@@ -526,6 +526,12 @@ protected:
+     /** writeDMX for Adjust mode */
+     void writeDMXAdjust(MasterTimer* timer, QList<Universe*> universes);
+ 
++    /** writeDMX for Limit mode */
++    void writeDMXLimit(QList<Universe*> universes);
++
++    /** Remove all output limits owned by this slider. */
++    void clearChannelLimits();
++
+ private:
+     /** Map used to lookup a GenericFader instance for a Universe ID */
+     QMap<quint32, QSharedPointer<GenericFader> > m_fadersMap;
