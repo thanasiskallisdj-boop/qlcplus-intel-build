@@ -1,4 +1,7 @@
 from pathlib import Path
+import os
+
+os.chdir(Path(__file__).resolve().parent.parent / "source")
 
 def edit(path, old, new, label):
     p = Path(path)
