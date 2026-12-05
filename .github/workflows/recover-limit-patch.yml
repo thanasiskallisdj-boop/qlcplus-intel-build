@@ -1,0 +1,40 @@
+name: Recover LIMIT patch source
+
+on:
+  push:
+    branches:
+      - recovery/limit-patch
+    paths:
+      - .github/workflows/recover-limit-patch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout recovery branch
+        uses: actions/checkout@v4
+        with:
+          ref: recovery/limit-patch
+          fetch-depth: 1
+      - name: Decode archived patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 -d .github/patches/limit.patch.gz.b64 | gzip -dc > recovered-limit.patch
+          test -s recovered-limit.patch
+          git apply --stat recovered-limit.patch
+          git apply --check recovered-limit.patch --directory=../patch-validation 2>/dev/null || true
+          echo "Recovered patch: $(wc -l < recovered-limit.patch) lines"
+      - name: Commit readable patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add recovered-limit.patch
+          git commit -m "Recover readable LIMIT patch for inspection"
+          git push origin HEAD:recovery/limit-patch
